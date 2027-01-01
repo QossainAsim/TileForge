@@ -6,12 +6,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -119,7 +121,9 @@ class DiskTileStore final : public TileStore {
         tiles_(config.run_dir / "tiles"),
         run_key_(run_key(config)),
         tile_size_(config.tile_size),
-        tile_count_(config.tiles_x * config.tiles_y) {
+        tiles_x_(config.tiles_x),
+        tiles_y_(config.tiles_y),
+        tile_count_(tiles_x_ * tiles_y_) {
     fs::create_directories(tmp_);
     fs::create_directories(tiles_);
   }
@@ -196,8 +200,31 @@ class DiskTileStore final : public TileStore {
     return recovered;
   }
 
-  void assemble(const std::vector<Tile>&, const fs::path&) override {
-    throw std::logic_error("not implemented");
+  void assemble(const std::vector<Tile>& tiles, const fs::path& ppm) override {
+    if (tiles.size() != tile_count_) throw std::runtime_error("incomplete tile grid");
+    std::vector<bool> seen(tile_count_, false);
+    for (const auto& tile : tiles) {
+      if (!valid_tile(tile) || tile.x >= tiles_x_ || tile.y >= tiles_y_ ||
+          tile.id != tile.y * tiles_x_ + tile.x || seen[tile.id]) {
+        throw std::runtime_error("invalid tile grid");
+      }
+      seen[tile.id] = true;
+    }
+
+    auto name = ppm.string() + ".tmp.XXXXXX";
+    File output(::mkstemp(name.data()));
+    if (output.get() == -1) fail("mkstemp", ppm);
+    try {
+      const fs::path temp(name);
+      write_image(output.get(), temp);
+      output.sync(temp);
+      output.close(temp);
+      if (::rename(temp.c_str(), ppm.c_str()) == -1) fail("rename", ppm);
+    } catch (...) {
+      ::unlink(name.c_str());
+      throw;
+    }
+    sync_dir(ppm.has_parent_path() ? ppm.parent_path() : fs::path("."));
   }
 
  private:
@@ -243,10 +270,38 @@ class DiskTileStore final : public TileStore {
     return rgb;
   }
 
+  void write_image(int fd, const fs::path& path) const {
+    const auto width = tiles_x_ * tile_size_;
+    const auto height = tiles_y_ * tile_size_;
+    const auto header = "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    write_all(fd, header.data(), header.size(), path);
+
+    const auto tile_row_bytes = tile_size_ * 3;
+    Rgb scanline(width * 3);
+    std::vector<Rgb> row(tiles_x_);
+    for (std::uint32_t y = 0; y < tiles_y_; ++y) {
+      for (std::uint32_t x = 0; x < tiles_x_; ++x) {
+        const auto id = y * tiles_x_ + x;
+        auto rgb = read_tile(tile_path(id), id);
+        if (!rgb) throw std::runtime_error("missing or invalid tile " + std::to_string(id));
+        row[x] = std::move(*rgb);
+      }
+      for (std::uint32_t line = 0; line < tile_size_; ++line) {
+        for (std::uint32_t x = 0; x < tiles_x_; ++x) {
+          std::copy_n(row[x].begin() + line * tile_row_bytes, tile_row_bytes,
+                      scanline.begin() + x * tile_row_bytes);
+        }
+        write_all(fd, scanline.data(), scanline.size(), path);
+      }
+    }
+  }
+
   fs::path tmp_;
   fs::path tiles_;
   std::uint64_t run_key_;
   std::uint32_t tile_size_;
+  std::uint32_t tiles_x_;
+  std::uint32_t tiles_y_;
   std::uint32_t tile_count_;
 };
 

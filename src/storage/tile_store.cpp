@@ -1,6 +1,8 @@
 #include "tileforge/tile_store.hpp"
 
+#include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <fcntl.h>
@@ -94,6 +97,21 @@ void sync_dir(const fs::path& path) {
   dir.sync(path);
 }
 
+std::optional<std::uint32_t> number(std::string_view name) {
+  if (name.empty() || (name.size() > 1 && name.front() == '0')) return std::nullopt;
+  std::uint32_t value = 0;
+  const auto end = name.data() + name.size();
+  const auto result = std::from_chars(name.data(), end, value);
+  if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+  return value;
+}
+
+bool temp_name(std::string_view stem) {
+  const auto dot = stem.find('.');
+  return dot != std::string_view::npos && number(stem.substr(0, dot)).has_value() &&
+         number(stem.substr(dot + 1)).value_or(0) > 0;
+}
+
 class DiskTileStore final : public TileStore {
  public:
   explicit DiskTileStore(const RunConfig& config)
@@ -142,8 +160,40 @@ class DiskTileStore final : public TileStore {
     return PublishResult::Published;
   }
 
-  std::vector<std::uint32_t> recover(const std::vector<Tile>&) override {
-    throw std::logic_error("not implemented");
+  std::vector<std::uint32_t> recover(const std::vector<Tile>& tiles) override {
+    std::vector<bool> expected(tile_count_, false);
+    for (const auto& tile : tiles) {
+      if (valid_tile(tile)) expected[tile.id] = true;
+    }
+
+    bool cleaned_tmp = false;
+    for (const auto& entry : fs::directory_iterator(tmp_)) {
+      const auto& path = entry.path();
+      if (path.extension() == ".part" && temp_name(path.stem().string()) &&
+          !fs::is_directory(entry.symlink_status())) {
+        discard(path);
+        cleaned_tmp = true;
+      }
+    }
+    if (cleaned_tmp) sync_dir(tmp_);
+
+    std::vector<std::uint32_t> recovered;
+    bool cleaned_tiles = false;
+    for (const auto& entry : fs::directory_iterator(tiles_)) {
+      const auto& path = entry.path();
+      if (path.extension() != ".tile" || fs::is_directory(entry.symlink_status())) continue;
+      const auto id = number(path.stem().string());
+      if (!id) continue;
+      if (*id < expected.size() && expected[*id] && read_tile(path, *id)) {
+        recovered.push_back(*id);
+      } else {
+        discard(path);
+        cleaned_tiles = true;
+      }
+    }
+    if (cleaned_tiles) sync_dir(tiles_);
+    std::sort(recovered.begin(), recovered.end());
+    return recovered;
   }
 
   void assemble(const std::vector<Tile>&, const fs::path&) override {

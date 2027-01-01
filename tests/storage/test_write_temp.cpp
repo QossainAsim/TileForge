@@ -1,6 +1,9 @@
+#include <csignal>
 #include <cstdint>
 #include <fstream>
 #include <system_error>
+
+#include <sys/resource.h>
 
 #include "check.hpp"
 #include "temp_dir.hpp"
@@ -33,4 +36,11 @@ int main() {
   CHECK(file.peek() == std::char_traits<char>::eof());
   CHECK_THROWS(store->write_temp(tile, 3, Rgb{0}), std::system_error);
   CHECK(!std::filesystem::exists(config.run_dir / "tmp/3.3.part"));
+
+  // A write that fails partway, here at a file size limit, leaves nothing behind.
+  std::signal(SIGXFSZ, SIG_IGN);
+  const rlimit limit{sizeof(TileFileHeader) + 1, RLIM_INFINITY};
+  CHECK(::setrlimit(RLIMIT_FSIZE, &limit) == 0);
+  CHECK_THROWS(store->write_temp(tile, 4, rgb), std::system_error);
+  CHECK(!std::filesystem::exists(config.run_dir / "tmp/3.4.part"));
 }

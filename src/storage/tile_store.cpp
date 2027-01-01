@@ -115,10 +115,17 @@ class DiskTileStore final : public TileStore {
                                 checksum(rgb)};
     File file(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0666));
     if (file.get() == -1) fail("open", path);
-    write_all(file.get(), &header, sizeof(header), path);
-    write_all(file.get(), rgb.data(), rgb.size(), path);
-    file.sync(path);
-    file.close(path);
+    try {
+      write_all(file.get(), &header, sizeof(header), path);
+      write_all(file.get(), rgb.data(), rgb.size(), path);
+      file.sync(path);
+      file.close(path);
+    } catch (...) {
+      // Nobody publishes a failed attempt, so do not leave half a tile behind. On a
+      // full disk that space is what the retry needs.
+      ::unlink(path.c_str());
+      throw;
+    }
   }
 
   PublishResult publish(const Tile& tile, std::uint32_t attempt) override {

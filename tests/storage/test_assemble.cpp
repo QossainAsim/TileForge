@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include <sys/stat.h>
+
 #include "check.hpp"
 #include "temp_dir.hpp"
 #include "tileforge/tile_store.hpp"
@@ -53,7 +55,9 @@ int main() {
 
   store->write_temp(tiles.front(), 1, Rgb(12, 4));
   CHECK(store->publish(tiles.front(), 1) == PublishResult::Published);
+  ::umask(022);
   store->assemble(tiles, ppm);
+  CHECK(fs::status(ppm).permissions() == fs::perms{0644});  // others can open the image
   const auto top_row = std::string(6, '\x01') + std::string(6, '\x02');
   const auto bottom_row = std::string(6, '\x03') + std::string(6, '\x04');
   CHECK(read(ppm) == "P6\n4 4\n255\n" + top_row + top_row + bottom_row + bottom_row);

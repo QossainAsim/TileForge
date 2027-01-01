@@ -217,6 +217,12 @@ class DiskTileStore final : public TileStore {
     try {
       const fs::path temp(name);
       write_image(output.get(), temp);
+      // mkstemp() creates the file as 0600. Give the image the permissions any other
+      // new file would get. umask() can only be read by setting it, which is safe
+      // here because the process is single-threaded.
+      const mode_t mask = ::umask(0);
+      ::umask(mask);
+      if (::fchmod(output.get(), 0666 & ~mask) == -1) fail("fchmod", temp);
       output.sync(temp);
       output.close(temp);
       if (::rename(temp.c_str(), ppm.c_str()) == -1) fail("rename", ppm);
